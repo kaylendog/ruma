@@ -1,6 +1,6 @@
 //! Matrix URIs.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use percent_encoding::{percent_decode_str, percent_encode};
 use ruma_identifiers_validation::{
@@ -448,11 +448,12 @@ pub struct MatrixUri {
     id: MatrixId,
     via: Vec<OwnedServerName>,
     action: Option<UriAction>,
+    other: BTreeMap<String, String>,
 }
 
 impl MatrixUri {
     pub(crate) fn new(id: MatrixId, via: Vec<OwnedServerName>, action: Option<UriAction>) -> Self {
-        Self { id, via, action }
+        Self { id, via, action, other: BTreeMap::new() }
     }
 
     /// The identifier represented by this `matrix:` URI.
@@ -482,22 +483,28 @@ impl MatrixUri {
 
         let mut via = vec![];
         let mut action = None;
+        let mut other = BTreeMap::new();
 
         for (key, value) in url.query_pairs() {
-            if key.as_ref() == "via" {
-                via.push(value.parse()?);
-            } else if key.as_ref() == "action" {
-                if action.is_some() {
-                    return Err(MatrixUriError::TooManyActions.into());
+            match key.as_ref() {
+                "via" => via.push(value.parse()?),
+                "action" => {
+                    if action.replace(value.as_ref().into()).is_some() {
+                        return Err(MatrixUriError::TooManyActions.into());
+                    }
                 }
-
-                action = Some(value.as_ref().into());
-            } else {
-                return Err(MatrixUriError::UnknownQueryItem.into());
+                key => {
+                    other.insert(key.to_owned(), value.to_string());
+                }
             }
         }
 
-        Ok(Self { id, via, action })
+        Ok(Self { id, via, action, other })
+    }
+
+    #[doc(hidden)]
+    pub fn _param(&self, key: impl AsRef<str>) -> Option<&str> {
+        self.other.get(key.as_ref()).map(|s| s.as_ref())
     }
 }
 
@@ -1078,15 +1085,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_matrixuri_unknown_query_item() {
-        assert_eq!(
-            MatrixUri::parse("matrix:roomid/roomid:notareal.hs?via=notareal.hs&fake=data")
-                .unwrap_err(),
-            MatrixUriError::UnknownQueryItem.into()
-        );
-    }
-
-    #[test]
     fn parse_matrixuri_wrong_identifier() {
         assert_matches!(
             MatrixUri::parse("matrix:notanidentifier").unwrap_err(),
@@ -1097,5 +1095,25 @@ mod tests {
             MatrixUri::parse("matrix:u/jplatte:notareal.hs/e/event:notareal.hs").unwrap_err(),
             Error::InvalidMatrixId(_)
         );
+    }
+
+    #[test]
+    fn parse_matrixuri_custom_query_params() {
+        let matrix_uri = MatrixUri::parse("matrix:u/user:notareal.hs?custom=data&other=value")
+            .expect("Failed to create MatrixUri.");
+
+        assert_eq!(matrix_uri._param("custom"), Some("data"));
+        assert_eq!(matrix_uri._param("other"), Some("value"));
+    }
+
+    #[test]
+    fn parse_matrixuri_custom_query_params_with_action_and_via() {
+        let matrix_uri =
+            MatrixUri::parse("matrix:u/user:notareal.hs?custom=data&action=chat&via=notareal.hs")
+                .expect("Failed to create MatrixUri.");
+
+        assert_eq!(matrix_uri.action(), Some(&UriAction::Chat));
+        assert_eq!(matrix_uri.via(), &[owned_server_name!("notareal.hs")]);
+        assert_eq!(matrix_uri._param("custom"), Some("data"));
     }
 }
